@@ -190,6 +190,9 @@ TEXT = {
         'f.key': '設定', 'f.target': '對象', 'f.alert': '警示', 'f.severity': '嚴重度', 'f.path': '路徑',
         'f.host': '站台', 'f.count': '次數', 'f.since': '開始', 'f.node': '節點', 'f.channel': '管道',
         'f.items': '項目', 'f.state': '狀態',
+        'f.outcome': '結果', 'f.last': '最近一次', 'a.more_sources': '另有 {n} 個來源', 'a.times': '{n} 次',
+        'a.blocked_now': 'IP 已封鎖中', 'a.more_sites': '另 {n} 個', 'a.all_blocked': '全部封鎖', 'a.none_blocked': '沒有封鎖',
+        'a.some_blocked': '部分封鎖', 'a.counts': '封鎖 {b}，放行且網站回了內容 (2xx) {p}，放行但沒有送出內容 {o}',
         'dir.tighten': '加強', 'dir.loosen': '放寬', 'dir.neutral': '不變',
         'k.attack_in_progress': '攻擊進行中', 'k.attack_passed': '攻擊可能沒被封鎖', 'k.false_positive': '誤判影響使用者',
         'k.integrity': '完整性問題', 'k.config_outside': '設定被外部修改', 'k.apply_failed': '套用失敗',
@@ -302,6 +305,9 @@ TEXT = {
         'f.proposals': 'Proposals', 'f.error': 'Error', 'f.file': 'File', 'f.key': 'Setting', 'f.target': 'Target',
         'f.alert': 'Alert', 'f.severity': 'Severity', 'f.path': 'Path', 'f.host': 'Site', 'f.count': 'Count',
         'f.since': 'Since', 'f.node': 'Node', 'f.channel': 'Channel', 'f.items': 'Items', 'f.state': 'State',
+        'f.outcome': 'Outcome', 'f.last': 'Last seen', 'a.more_sources': '{n} more sources', 'a.times': '{n} times',
+        'a.blocked_now': 'IP blocked now', 'a.more_sites': '{n} more', 'a.all_blocked': 'all blocked', 'a.none_blocked': 'not blocked',
+        'a.some_blocked': 'partly blocked', 'a.counts': 'blocked {b}, let through and answered with content (2xx) {p}, let through with nothing served {o}',
         'dir.tighten': 'tightening', 'dir.loosen': 'loosening', 'dir.neutral': 'neutral',
         'k.attack_in_progress': 'attack in progress', 'k.attack_passed': 'attack may have passed',
         'k.false_positive': 'false positive affecting users', 'k.integrity': 'integrity problem',
@@ -415,6 +421,9 @@ TEXT = {
         'f.proposals': '提案', 'f.error': 'エラー', 'f.file': 'ファイル', 'f.key': '設定', 'f.target': '対象',
         'f.alert': 'アラート', 'f.severity': '重大度', 'f.path': 'パス', 'f.host': 'サイト', 'f.count': '回数',
         'f.since': '開始', 'f.node': 'ノード', 'f.channel': 'チャネル', 'f.items': '項目', 'f.state': '状態',
+        'f.outcome': '結果', 'f.last': '最終', 'a.more_sources': 'ほか {n} 件の送信元', 'a.times': '{n} 回',
+        'a.blocked_now': 'IP をブロック中', 'a.more_sites': 'ほか {n} 件', 'a.all_blocked': 'すべてブロック', 'a.none_blocked': 'ブロックなし',
+        'a.some_blocked': '一部ブロック', 'a.counts': 'ブロック {b}、通過してサイトが内容を返した (2xx) {p}、通過したが内容は送信なし {o}',
         'dir.tighten': '強化', 'dir.loosen': '緩和', 'dir.neutral': '変化なし',
         'k.attack_in_progress': '攻撃が進行中', 'k.attack_passed': '攻撃が防がれていない可能性',
         'k.false_positive': '誤検知が利用者に影響', 'k.integrity': '完全性の問題', 'k.config_outside': '設定の外部変更',
@@ -693,6 +702,44 @@ def alert_text(lang, d):
     return _t(lang, 'r.' + msg, **kw)
 
 
+def attack_sites(lang, d):
+    sites = [x for x in d.get('sites') or [] if isinstance(x, (list, tuple)) and len(x) == 2][:5]
+    more = (_int(d.get('site_n')) or 0) - len(sites)
+    return ', '.join('%s (%s)' % (_v(h, 100), _t(lang, 'a.times', n=_int(n) or 0)) for h, n in sites) + \
+        ((', ' + _t(lang, 'a.more_sites', n=more)) if more > 0 else '')
+
+
+def attack_lines(lang, d):
+    """An attack alert's sources, outcome and last time (0.5.55): where it comes from and whether it got through, at a
+    glance."""
+    out = []
+    for s in (d.get('sources_top') or [])[:3]:
+        if not isinstance(s, dict):
+            continue
+        bits = [_v(s.get('ip'), 64)]
+        if s.get('cc'):
+            bits.append(_v(s['cc'], 4))
+        if s.get('asn') or s.get('org'):
+            bits.append(_v(' '.join(x for x in (('AS%s' % _int(s['asn'])) if s.get('asn') else '', _v(s.get('org'), 80)) if x)))
+        if s.get('lists'):
+            bits.append(_v(', '.join(str(x) for x in s['lists'][:3]), 120))
+        if s.get('blocked'):
+            bits.append(_t(lang, 'a.blocked_now'))
+        bits.append(_t(lang, 'a.times', n=_int(s.get('n')) or 0))
+        out.append((_t(lang, 'f.src_ip'), ' · '.join(b for b in bits if b)))
+    more = (_int(d.get('sources_n')) or 0) - len(out)
+    if out and more > 0:
+        out.append((_t(lang, 'f.src_ip'), _t(lang, 'a.more_sources', n=more)))
+    o = d.get('outcomes') if isinstance(d.get('outcomes'), dict) else None
+    if o:
+        b, p, x = (_int(o.get(k)) or 0 for k in ('blocked', 'passed', 'other'))
+        word = 'a.all_blocked' if b and not (p or x) else 'a.none_blocked' if not b else 'a.some_blocked'
+        out.append((_t(lang, 'f.outcome'), '%s (%s)' % (_t(lang, word), _t(lang, 'a.counts', b=b, p=p, o=x))))
+    if d.get('last_at'):
+        out.append((_t(lang, 'f.last'), _v(str(d['last_at'])[:16].replace('T', ' '), 20)))
+    return out
+
+
 def render(db, cfg, event, d):
     lang = cfg['notify']['language']
     L = lambda k: _t(lang, k)       # noqa: E731
@@ -787,9 +834,13 @@ def render(db, cfg, event, d):
         kind = d.get('kind') or 'other'
         kw['kind'] = L('k.' + kind) if ('k.' + kind) in TEXT['en'] else kind
         sev = d.get('alert_severity') if d.get('alert_severity') in SEVERITIES else 'warning'
+        facts.append((L('f.node'), cfg['node']['id']))      # which machine (0.5.55: several report to one channel)
+        if not d.get('host') and d.get('sites'):
+            d = dict(d, host=attack_sites(lang, d))
         for k, label in (('host', 'f.host'), ('path', 'f.path'), ('count', 'f.count')):
             if d.get(k):
                 facts.append((L(label), d[k]))
+        facts += attack_lines(lang, d)
         text = alert_text(lang, d)
         if d.get('msg') == 'intel_check' and d.get('conditions'):
             facts.append((L('f.conditions'), d['conditions']))
@@ -892,7 +943,10 @@ _SAMPLE_CHANGE = {'kind': 'confident_block', 'op': 'add', 'direction': 'tighten'
                   'proposed_by': 'analyst', 'reason': 'Block probes for /.env on all sites', 'state': 'pending_approval'}
 SAMPLES = {
     'alert.created': {'kind': 'attack_passed', 'alert_severity': 'critical', 'host': 'app.example.com', 'path': '/.env',
-                      'count': 3, 'reason': 'probe answered 200', 'link': '/alerts'},
+                      'count': 3, 'reason': 'probe answered 200', 'link': '/alerts',
+                      'sources_top': [{'ip': '203.0.113.45', 'n': 3, 'cc': 'NL', 'asn': 64500, 'org': 'Example Hosting',
+                                       'lists': ['CINS Army'], 'blocked': True}],
+                      'sources_n': 1, 'outcomes': {'blocked': 0, 'passed': 3, 'other': 0}, 'last_at': '2026-01-02T03:04:05+08:00'},
     'alert.reminder': {'open': 4, 'items': [{'id': 7, 'kind': 'attack_passed', 'summary': 'app.example.com /.env'},
                                             {'id': 8, 'kind': 'false_positive', 'summary': 'shop.example.com /api/notes'},
                                             {'id': 9, 'kind': 'attack_in_progress',

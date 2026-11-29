@@ -2,6 +2,10 @@
 
 **English** · [繁體中文](CHANGELOG_zh-TW.md) · [日本語](CHANGELOG_ja.md)
 
+## 0.5.55 (2026-11-29)
+
+- An "attack in progress" or "attack may have passed" notification now says where the attack comes from and how it ended, so a person can judge it at a glance: which node and which sites, the main sources (country, network, the IP lists that name them, whether the address is blocked now) with their counts and how many more there are, the outcome (all, partly or not blocked: refused by the WAF, let through with content (2xx), let through with nothing served) and the last time it was seen. Every alert notification also names the node. Alerts raised before this version read as before.
+
 ## 0.5.54 (2026-11-29)
 
 - With the model set to "default" in Settings, the second-tier threat intelligence stopped running (the system check said the LLM was not configured) while its connection test passed: the test used the first model the server lists, the scheduled run treated the empty model as not configured. The first-tier event analysis, the single-event AI analysis and the threat intelligence now all do what the test does and use the server's first listed model, and the run record names the model used. At OpenAI itself a model is still required.

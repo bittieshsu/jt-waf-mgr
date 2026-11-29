@@ -695,6 +695,15 @@ class TestFalsePositivesAndAlerts(AnalystBase):
         ap = self.app.db.one("SELECT * FROM alerts WHERE kind='attack_passed'")
         d = json.loads(ap['details'])
         self.assertEqual((d['path'], d['host'], d['count']), ('/.env', 'app.example.com', 3))
+        # 0.5.55: where it comes from and how it ended, for the notification
+        self.assertEqual(d['sources_n'], 3)
+        self.assertEqual({s['ip'] for s in d['sources_top']}, {'203.0.113.7', '203.0.113.8', '198.51.100.9'})
+        self.assertEqual(d['outcomes'], {'blocked': 0, 'passed': 3, 'other': 0})
+        self.assertEqual(d['sites'], [['app.example.com', 3]])
+        self.assertTrue(d['last_at'])
+        ip = json.loads(self.app.db.one("SELECT * FROM alerts WHERE kind='attack_in_progress'")['details'])
+        self.assertEqual(ip['outcomes']['passed'], 6)
+        self.assertEqual(ip['site_n'], 2)
         self.assertEqual(len(out['proposals']), 2)
         self.assertEqual(json.loads(self.last_run()['alerts'])[0]['kind'], 'attack_passed')
         # next run: the path has an open change now, no second alert

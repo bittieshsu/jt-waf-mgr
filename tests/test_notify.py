@@ -432,6 +432,36 @@ class TestAlerts(NotifyBase):
         self.send()
         self.assertEqual(json.loads(self.hook.seen[0]['body'])['severity'], 'critical')
 
+    def test_attack_alert_says_where_from_and_how_it_ended(self):
+        """0.5.55: the node, the sites, the sources (country, network, lists, blocked now) and blocked or let through."""
+        self.webhook()
+        alerts.raise_alert(self.app.db, self.app.audit, 'analyst', 'attack_in_progress', 'warning', 'attack_in_progress:/x',
+                           {'path': '/x, /y', 'count': 73, 'reason': 'one source scanning',
+                            'sources_top': [{'ip': '203.0.113.45', 'n': 70, 'cc': 'NL', 'asn': 64500, 'org': 'Example Hosting',
+                                             'lists': ['CINS Army'], 'blocked': True}, {'ip': '198.51.100.9', 'n': 3}],
+                            'sources_n': 4, 'sites': [['app.example.com', 50], ['shop.example.com', 23]], 'site_n': 2,
+                            'outcomes': {'blocked': 60, 'passed': 0, 'other': 13}, 'last_at': '2026-01-02T03:04:05+08:00'},
+                           link='/analysis/1')
+        d = json.loads(self.rows(event='alert.created')[0]['details'])
+        self.setn(language='zh-TW')
+        f = dict(notify.render(self.app.db, self.app.cfg, 'alert.created', d).facts)
+        m = notify.render(self.app.db, self.app.cfg, 'alert.created', d)
+        self.assertIn(('節點', self.app.cfg['node']['id']), m.facts)
+        self.assertEqual(f['站台'], 'app.example.com (50 次), shop.example.com (23 次)')
+        src = [v for k, v in m.facts if k == '來源']
+        self.assertEqual(src[0], '203.0.113.45 · NL · AS64500 Example Hosting · CINS Army · IP 已封鎖中 · 70 次')
+        self.assertEqual(src[1], '198.51.100.9 · 3 次')
+        self.assertEqual(src[2], '另有 2 個來源')
+        self.assertEqual(f['結果'], '部分封鎖 (封鎖 60，放行且網站回了內容 (2xx) 0，放行但沒有送出內容 13)')
+        self.assertEqual(f['最近一次'], '2026-01-02 03:04')
+        self.setn(language='en')
+        f = dict(notify.render(self.app.db, self.app.cfg, 'alert.created', dict(d, outcomes={'blocked': 5})).facts)
+        self.assertTrue(f['Outcome'].startswith('all blocked'))
+        # an alert without the summary (older ones, other kinds) reads as before, with the node
+        f = dict(notify.render(self.app.db, self.app.cfg, 'alert.created', {'kind': 'false_positive', 'path': '/z'}).facts)
+        self.assertNotIn('Outcome', f)
+        self.assertIn('Node', f)
+
 
 class TestSettings(NotifyBase):
     def test_validation(self):

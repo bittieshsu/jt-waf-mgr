@@ -1224,10 +1224,72 @@ def _alert(app, st, kind, severity, dedup, details, link):
     st['alerts'].append(dict({'alert_id': aid, 'kind': kind, 'severity': severity}, **details))
 
 
+ATTACK_TOP_SOURCES = 3
+
+
+def attack_facts(app, raws, since):
+    """Who is behind an attack alert and what came of it, for the person who reads the notification first (0.5.55):
+    the outside sources (country, network, the IP lists that name them, blocked now), the sites, how the requests
+    ended (refused by the WAF / the site answered with content / neither) and when the last one came. raws: the exact
+    request paths of the alert's candidates."""
+    raws = sorted({str(r) for r in raws if r})[:400]
+    if not raws:
+        return {}
+    srcs, sites, last = collections.Counter(), collections.Counter(), 0
+    out = {'blocked': 0, 'passed': 0, 'other': 0}
+    for i in range(0, len(raws), 200):
+        chunk = raws[i:i + 200]
+        for e in app.db.q("SELECT ts, host, src_ip, status, outcome FROM events WHERE ts>=? AND origin='external' "
+                          "AND path IN (%s) LIMIT ?" % ','.join('?' * len(chunk)), [since] + chunk + [MAX_EVENTS]):
+            srcs[e['src_ip'] or '-'] += 1
+            sites[(e['host'] or '-').lower()] += 1
+            last = max(last, e['ts'] or 0)
+            if e['outcome'] == 'blocked':
+                out['blocked'] += 1
+            elif e['status'] is not None and 200 <= e['status'] < 300:
+                out['passed'] += 1          # the site answered with content
+            else:
+                out['other'] += 1           # not refused, but nothing served either (404, redirect, error)
+    if not srcs:
+        return {}
+    from .web import api
+    iprep_on = bool(app.cfg['iprep']['enabled']) and getattr(app, 'iprep', None) is not None
+    top = []
+    for ip, n in srcs.most_common(ATTACK_TOP_SOURCES):
+        s = {'ip': ip, 'n': n}
+        try:
+            g = api.geo(ip) or {}
+        except Exception:           # noqa: BLE001 -- a broken GeoIP database never stops an alert
+            g = {}
+        for k in ('cc', 'asn', 'org'):
+            if g.get(k):
+                s[k] = g[k]
+        if iprep_on:
+            try:
+                s['lists'] = [h['name'] for h in app.iprep.list_hits(ip)][:3]
+            except Exception:       # noqa: BLE001
+                pass
+        try:
+            s['blocked'] = bool(app.blocks.blocked(ip))
+        except Exception:           # noqa: BLE001
+            pass
+        top.append(s)
+    return {'sources_top': top, 'sources_n': len(srcs), 'sites': [[h, n] for h, n in sites.most_common(5)],
+            'site_n': len(sites), 'outcomes': out, 'last_at': util.iso(last) if last else None}
+
+
 def _alerts(app, a, st, by_id, fp_by_id, verdicts, model_alerts, adopted, model, log):
     """Exclusion proposals for false positives (a person approves) and the alerts of this run."""
     run_link = '/analysis/%s' % st.get('run_id')
     prop_of = {p['id']: p['change_id'] for p in st['proposals']}
+    since = util.now() - a['window_hours'] * 3600
+
+    def facts(ids):
+        try:
+            return attack_facts(app, [r for i in ids if i in by_id for r in by_id[i][1].get('variants') or ()], since)
+        except Exception:           # noqa: BLE001 -- the alert goes out even when its summary cannot be made
+            traceback.print_exc()
+            return {}
     # an attack probe the site answered with content: someone has to look whether it got anything
     passed = 0
     for cid, (c, g) in by_id.items():
@@ -1241,8 +1303,8 @@ def _alerts(app, a, st, by_id, fp_by_id, verdicts, model_alerts, adopted, model,
                 continue
             hosts = [h for h, _ in g['passed'].most_common(5)]
             _alert(app, st, 'attack_passed', 'critical', 'attack_passed:%s' % c['path'],
-                   {'path': c['path'], 'host': ', '.join(hosts), 'count': sum(g['passed'].values()),
-                    'reason': v.get('reason') or '', 'change_id': prop_of.get(cid)},
+                   dict(facts([cid]), path=c['path'], host=', '.join(hosts), count=sum(g['passed'].values()),
+                        reason=v.get('reason') or '', change_id=prop_of.get(cid)),
                    '/changes/%s' % prop_of[cid] if prop_of.get(cid) else run_link)
     # users blocked by a false positive: propose a narrow exclusion and say so
     made = 0
@@ -1300,9 +1362,10 @@ def _alerts(app, a, st, by_id, fp_by_id, verdicts, model_alerts, adopted, model,
                  and not in_conflict(st, by_id[i][0]['path'])]
         if not paths:
             continue
+        ids = [i for i in al['ids'] if i in by_id and by_id[i][0]['path'] in paths]
         _alert(app, st, al['kind'], al['severity'], '%s:%s' % (al['kind'], paths[0]),
-               {'path': ', '.join(paths[:5]), 'count': sum(by_id[i][0]['events'] for i in al['ids'] if i in by_id),
-                'reason': al['reason']}, run_link)
+               dict(facts(ids), path=', '.join(paths[:5]), count=sum(by_id[i][0]['events'] for i in al['ids'] if i in by_id),
+                    reason=al['reason']), run_link)
 
 
 # --- reading (API) -----------------------------------------------------------------------------
