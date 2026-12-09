@@ -2,6 +2,7 @@
 import http.server
 import json
 import os
+import re
 import threading
 import time
 import unittest
@@ -409,6 +410,52 @@ class TestRuns(AnalystBase):
         self.app.db.x('UPDATE changes SET updated_at=? WHERE id=?', (time.time() - 31 * 86400, cid))
         self.assertEqual(len(self.run_analyst()['proposals']), 1)
 
+    def test_a_rule_a_person_removed_is_not_proposed_again(self):
+        """0.5.56: on a production site a person removed a block and the next run proposed (and applied) the same block."""
+        self.adopt()
+        self.probes('/.env', 4)
+        self.answer(lambda p: [{'id': p['/.env'], 'verdict': 'attack_probe', 'confidence': 0.95, 'regex': r'^/\.env$'}])
+        cid = self.run_analyst()['proposals'][0]
+        self.wf.run_checks(cid)
+        self.wf.approve(cid, self.user('appr'), None, 'block the env probes')
+        self.fake_apply()
+        self.assertEqual(self.wf.get(cid)['state'], 'applied')
+        item = self.app.db.one("SELECT id, rule_id FROM managed_rules WHERE kind='confident_block' AND deleted=0 "
+                               'ORDER BY id DESC LIMIT 1')
+        rm = self.wf.propose('delete', 'confident_block', {}, 'a false positive after all', 'boss', item_id=item['id'],
+                             role='admin')
+        self.app.db.x("UPDATE changes SET state='applied' WHERE id=?", (rm,))
+        self.app.db.x('UPDATE managed_rules SET deleted=1 WHERE id=?', (item['id'],))
+        self.assertEqual([(c, s) for c, s, _ in analyst.declined(self.app)], [(rm, 'removed')])
+        self.probes('/.env', 2, ips=('203.0.113.72', '203.0.113.73'))
+        self.srv.seen.clear()
+        out = self.run_analyst()
+        self.assertEqual(out['proposals'], [])
+        sk = json.loads(self.last_run()['skipped'])
+        self.assertIn({'path': '/.env', 'reason': 'declined_recently', 'change_id': rm, 'state': 'removed'}, sk)
+        self.assertEqual(self.srv.seen, [])
+
+    def test_a_path_with_an_exclusion_is_the_applications_normal_use(self):
+        """0.5.56: a path a person excluded from a CRS rule (in force or waiting), or one a protection set excludes, is
+        not a probe: the analyst does not ask about it or propose blocking it."""
+        self.adopt()
+        self.wf.propose('add', 'exclusion', {'host': {'mode': 'exact', 'value': 'app.example.com'},
+                                             'path': {'mode': 'exact', 'value': '/app/config.json'}, 'method': 'GET',
+                                             'action': 'remove_target_by_id', 'rule_ids': [930130],
+                                             'targets': ['REQUEST_FILENAME']}, 'the app loads it', 'appr')
+        self.probes('/app/config.json', 4)
+        self.probes('/modern/runtime-config.json', 4)            # the Zimbra protection set excludes it
+        self.answer(lambda p: [{'id': i, 'verdict': 'attack_probe', 'confidence': 0.99, 'regex': '^' + re.escape(k) + '$'}
+                               for k, i in p.items()])
+        out = self.run_analyst()
+        self.assertEqual(out['proposals'], [])
+        reasons = {s['path']: s for s in json.loads(self.last_run()['skipped']) if s.get('path')}
+        self.assertEqual(reasons['/app/config.json']['reason'], 'known_normal')
+        self.assertIn('open_change', reasons['/app/config.json'])
+        self.assertEqual((reasons['/modern/runtime-config.json']['reason'], reasons['/modern/runtime-config.json']['protset']),
+                         ('known_normal', 'zimbra/modern-runtime-config'))
+        self.assertEqual(self.srv.seen, [])
+
     def test_llm_failures_propose_nothing(self):
         self.adopt()
         self.probes('/.env', 4)
@@ -796,27 +843,79 @@ class TestBatches(AnalystBase):
 
         def tight(body):
             rooms.append(body['max_tokens'])
-            if body['max_tokens'] < 9000:
+            if body['max_tokens'] < 6000:
                 return 502, cut
             return 200, json.dumps({'verdicts': [{'id': 'c1', 'verdict': 'unsure', 'confidence': 0.5, 'reason': 'x'}]})
         self.srv.reply = tight
         out = self.run_analyst()
         self.assertIsNone(out['error'], out)
-        self.assertEqual(rooms, [4096, 8192, 16384])
+        self.assertEqual(rooms, [4096, 8192])
         log = json.loads(self.last_run()['error_log'])
-        self.assertEqual([(x['code'], x['max_tokens']) for x in log], [('output_truncated', 4096), ('output_truncated', 8192)])
-        # an OpenAI-compatible server that answers 200 with finish_reason "length": the same
+        self.assertEqual([(x['code'], x['max_tokens']) for x in log], [('output_truncated', 4096)])
+        # 0.5.56: an OpenAI-compatible server that answers 200 with finish_reason "length" every time (a model that keeps
+        # thinking): twice the room once, then this one candidate is given up and left out of the next runs
         rooms.clear()
         self.srv.reply = lambda body: (rooms.append(body['max_tokens']) or 200, '{"verdicts": [', 'length')
         out = self.run_analyst()
         self.assertTrue(out['error'].startswith('output_truncated'), out)
-        self.assertEqual(rooms, [4096, 8192, analyst.MAX_OUT])           # never past the largest room, no waiting retries
+        self.assertEqual(rooms, [4096, 8192])                            # no 16384: more room did not help
         self.assertFalse(analyst.transient(out['error']))
+        log = json.loads(self.last_run()['error_log'])
+        self.assertEqual((log[-1]['gave_up'], log[-1]['paths']), (True, ['/.env']))
         # 0.5.23: the answers cut short were produced and count against the token limits
         self.assertGreater(json.loads(self.last_run()['usage'] or '{}').get('total_tokens', 0), 0)
+        rooms.clear()
+        out = self.run_analyst()
+        self.assertEqual((rooms, out['error']), ([], None))
+        self.assertIn('model_stuck_recently', {s['reason'] for s in json.loads(self.last_run()['skipped'])})
+        self.app.db.x('UPDATE analyst_runs SET started_at=?', (time.time() - (analyst.STUCK_HOURS + 1) * 3600,))
+        self.run_analyst()
+        self.assertEqual(rooms, [4096, 8192])                            # asked again after STUCK_HOURS
         self.assertEqual(analyst.out_budget(3), 4096)
         self.assertEqual(analyst.out_budget(15), 1024 + 640 * 15)
         self.assertEqual(analyst.out_budget(100), analyst.MAX_OUT)
+
+    def test_a_batch_the_model_cannot_answer_is_split(self):
+        for p in ('/a.php', '/b.php', '/c.php', '/d.php'):
+            self.probes(p, 3)
+        calls = []
+
+        def reply(body):
+            ids = [c['id'] for c in candidates_of(body)]
+            calls.append((len(ids), body['max_tokens']))
+            if len(ids) > 2:
+                return 200, '{"verdicts": [', 'length'
+            return 200, json.dumps({'verdicts': [{'id': i, 'verdict': 'unsure', 'confidence': 0.5, 'reason': 'x'} for i in ids]})
+        self.srv.reply = reply
+        out = self.run_analyst()
+        self.assertIsNone(out['error'], out)
+        self.assertEqual(calls, [(4, 4096), (4, 8192), (2, 4096), (2, 4096)])
+        v = {x['id']: x['verdict'] for x in json.loads(self.last_run()['verdicts'])}
+        self.assertEqual(set(v.values()), {'unsure'})
+        self.assertIn('batch_split', [x['code'] for x in json.loads(self.last_run()['error_log'])])
+        self.assertGreater(self.last_run()['llm_seconds'], -1)
+
+    def test_the_same_failure_is_told_once(self):
+        from jtwafmgr import notify
+        self.probes('/.env', 4)
+
+        def told():
+            a = self.app.db.one("SELECT result, details FROM audit WHERE action='analyst.run' ORDER BY id DESC LIMIT 1")
+            return notify.event_of('analyst.run', a['result'], json.loads(a['details']))
+        self.srv.reply = lambda body: (500, '')
+        timer = lambda: analyst.run(self.app, force=True, log=self.logs.append, trigger='timer')   # noqa: E731
+        timer()
+        self.assertEqual(told(), 'analyst.failed')
+        timer()
+        self.assertIsNone(told())                                  # the same cause again: not told every 30 minutes
+        self.srv.reply = lambda body: (401, '')
+        timer()
+        self.assertEqual(told(), 'analyst.failed')                 # another cause: told
+        self.srv.reply = lambda body: (200, '{"verdicts": []}')
+        timer()
+        self.srv.reply = lambda body: (401, '')
+        timer()
+        self.assertEqual(told(), 'analyst.failed')                 # after a run that worked: told again
 
     def test_token_limit_turns_to_the_program_rules_and_refuses_event_analysis(self):
         from jtwafmgr import eventai

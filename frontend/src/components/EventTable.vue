@@ -33,16 +33,21 @@
     </span></template>
     <template #cell-status="{ row }"><span class="mono">{{ row.status ?? '—' }}</span></template>
     <template #cell-rules="{ row }">
-      <template v-if="filterable">
-        <FilterValue v-for="f in row.families || []" :key="'f' + f" quiet class="chip fam" :value="f" :text="t('family.' + f)" :field="t('event.family')" :active="act('family', f)" @filter="(m) => emit('filter', 'family', f, m)">{{ t('family.' + f) }}</FilterValue>
-        <FilterValue v-for="r in (row.local_rule_ids || [])" :key="'l' + r" quiet class="chip local mono" :value="String(r)" :field="t('filter.rule_id')" :to="'/rules/' + r" :active="act('rule_id', String(r))" @filter="(m) => emit('filter', 'rule_id', String(r), m)">{{ r }}</FilterValue>
-        <span class="rules-ids mono"><FilterValue v-for="r in otherIds(row).shown" :key="'r' + r" quiet class="ruleid" :value="String(r)" :field="t('filter.rule_id')" :to="'/rules/' + r" :active="act('rule_id', String(r))" @filter="(m) => emit('filter', 'rule_id', String(r), m)">{{ r }}</FilterValue><template v-if="otherIds(row).more"> +{{ otherIds(row).more }}</template></span>
-      </template>
-      <template v-else>
-        <span v-for="f in row.families || []" :key="'f' + f" class="chip fam">{{ t('family.' + f) }}</span>
-        <span v-for="r in (row.local_rule_ids || [])" :key="'l' + r" class="chip local mono">{{ r }}</span>
-        <span class="rules-ids mono">{{ ruleIds(row) }}</span>
-      </template>
+      <div class="rulecell">
+        <div v-if="(row.families || []).length" class="rc-fams">
+          <template v-if="filterable">
+            <FilterValue v-for="f in row.families" :key="'f' + f" quiet class="rc-fam" :value="f" :text="t('family.' + f)" :field="t('event.family')" :active="act('family', f)" @filter="(m) => emit('filter', 'family', f, m)">{{ t('family.' + f) }}</FilterValue>
+          </template>
+          <template v-else><span v-for="f in row.families" :key="'f' + f" class="rc-fam"><span class="fv-text">{{ t('family.' + f) }}</span></span></template>
+        </div>
+        <div v-if="allIds(row).ids.length" class="rc-ids mono">
+          <template v-if="filterable">
+            <FilterValue v-for="r in allIds(row).ids" :key="'r' + r.id" quiet class="rid" :class="{ local: r.local }" :value="String(r.id)" :field="t('filter.rule_id')" :to="'/rules/' + r.id" :active="act('rule_id', String(r.id))" @filter="(m) => emit('filter', 'rule_id', String(r.id), m)">{{ r.id }}</FilterValue>
+          </template>
+          <template v-else><span v-for="r in allIds(row).ids" :key="'r' + r.id" class="rid" :class="{ local: r.local }"><span class="fv-text">{{ r.id }}</span></span></template>
+          <span v-if="allIds(row).more" class="rid more">+{{ allIds(row).more }}</span>
+        </div>
+      </div>
     </template>
     <template #cell-decided_by="{ row }">
       <FilterValue v-if="filterable && row.decided_by" :value="row.decided_by" :text="t('decided.' + row.decided_by)" :field="t('event.decided_by')" :active="act('decided_by', row.decided_by)" @filter="(m) => emit('filter', 'decided_by', row.decided_by, m)">{{ t('decided.' + row.decided_by) }}</FilterValue>
@@ -104,14 +109,13 @@ const cols = computed(() => [
   { key: 'origin', label: t('event.origin'), hidden: true, text: (e) => t('origin.' + (e.origin || 'external')) },
 ])
 
-function otherIds(e) {
-  const local = new Set(e.local_rule_ids || [])
-  const ids = (e.rule_ids || []).filter((r) => !local.has(r))
-  return { shown: ids.slice(0, 6), more: Math.max(0, ids.length - 6) }
-}
-function ruleIds(e) {
-  const o = otherIds(e)
-  return o.shown.join(' ') + (o.more ? ' +' + o.more : '')
+// the rule ids of one event: this site's own rules first (highlighted), then up to 6 others
+function allIds(e) {
+  const localIds = e.local_rule_ids || []
+  const local = new Set(localIds)
+  const others = (e.rule_ids || []).filter((r) => !local.has(r))
+  return { ids: [...localIds.map((id) => ({ id, local: true })), ...others.slice(0, 6).map((id) => ({ id, local: false }))],
+           more: Math.max(0, others.length - 6) }
 }
 </script>
 

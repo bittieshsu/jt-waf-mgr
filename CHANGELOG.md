@@ -2,6 +2,21 @@
 
 **English** · [繁體中文](CHANGELOG_zh-TW.md) · [日本語](CHANGELOG_ja.md)
 
+## 0.5.56 (2026-12-09)
+
+- Zimbra protection set: three entries for what the CRS refuses in normal use, measured on a real site:
+  - The Modern web client stayed on its loading spinner from outside: it loads /modern/runtime-config.json at start, the name contains "config.json" (on the CRS list of restricted files) and rule 930130 refused it. An exclusion for that one path (GET only). Ticked when the CRS score refuses outside requests.
+  - Phones synchronising with ActiveSync (application/vnd.ms-sync.wbxml, not on the CRS list of allowed content types) were refused by rule 920420. An exclusion for ActiveSync POSTs with that content type only. Ticked when the CRS score refuses outside requests.
+  - Request bodies ModSecurity did not inspect (too large or unparsable) refused from outside, except /service/soap (some web client requests ModSecurity cannot parse: saving drafts, sending mail, calendar free/busy) and /service/upload (attachments over the limit). Not ticked by default.
+  - Replayed in a real nginx + ModSecurity 3.0.9 and 3.0.17 + CRS 4.30 sandbox with the outside CRS score block: all 45 requests of the set as expected; without the new entries the ActiveSync request and the large upload were refused.
+- Event analysis:
+  - A block a person removed was proposed again by the next run (half an hour later) and, with automatic apply on, applied again. A rule a person removes or switches off now counts like a turned-down proposal for 30 days.
+  - It no longer proposes blocking a path that an exclusion covers (in force, waiting for approval, or in a protection set): a path someone excluded from a CRS rule because the application needs it is no probe. It had proposed and applied a block of the Zimbra Modern client's configuration file while the exclusion for it waited for approval.
+  - A model that keeps thinking: an answer cut short is asked again once with twice the room (no longer up to 16384 tokens, which took up to 9 minutes and failed the same way at temperature 0), then the candidates are asked in two smaller batches; a single candidate it still cannot answer is left out for 6 hours. The time spent on failed answers now counts (failed runs showed 0 seconds).
+  - A scheduled run that fails for the same reason as the run before is no longer notified every time: once when it starts (a passing LLM-server error: the second time), again when the cause changes or after a run that worked.
+- Events list: the rules column lines up: the attack types on one line, the rule numbers below in columns of equal width (site rules with a tinted background only).
+- Change page: the history lines up in columns (time, step, person), the text starting under the step.
+
 ## 0.5.55 (2026-11-29)
 
 - An "attack in progress" or "attack may have passed" notification now says where the attack comes from and how it ended, so a person can judge it at a glance: which node and which sites, the main sources (country, network, the IP lists that name them, whether the address is blocked now) with their counts and how many more there are, the outcome (all, partly or not blocked: refused by the WAF, let through with content (2xx), let through with nothing served) and the last time it was seen. Every alert notification also names the node. Alerts raised before this version read as before.

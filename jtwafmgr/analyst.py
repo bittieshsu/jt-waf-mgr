@@ -29,6 +29,7 @@ import os
 import re
 import time
 import traceback
+import urllib.parse
 
 from . import llm, reasons, rulegen, util
 from .changes import FINAL, ChangeError
@@ -77,6 +78,11 @@ MAX_OUT = 16384                               # the most output room a batch is 
 # candidate failed every run), and an answer cut short is asked again with twice the room, up to MAX_OUT
 def out_budget(n):
     return min(MAX_OUT, max(4096, 1024 + 640 * n))
+# 0.5.56: more room does not help a model that keeps thinking (2026-12-09, a production site: gemma4 on Ollama filled 4096,
+# 8192 and 16384 tokens of thinking for the same 4 candidates, 12 minutes a run, every run, temperature 0 giving the
+# same answer each time). Twice the room once, then the batch is split in two; one candidate it still cannot answer
+# is left out of the runs of the next STUCK_HOURS.
+STUCK_HOURS = 6
 REPLY_EXCERPT = 4000
 SLACK = 60             # the timer wakes the job every 5 minutes (with some jitter); a run is due a minute early
 # Paths a probe regex must never match (besides what rulegen and the evidence check refuse).
@@ -388,7 +394,9 @@ def coverage(app):
 
 
 def declined(app):
-    """[(change id, state, matcher)] of the analyst's own proposals a person (or a check) turned down lately."""
+    """[(change id, state, matcher)] of the analyst's own proposals a person (or a check) turned down lately -- and
+    (0.5.56) of its rules a person removed or switched off later (state "removed"): proposing the same block again
+    half an hour later put back what a person had just taken away."""
     since = util.now() - DECLINE_DAYS * 86400
     out = []
     for c in app.db.q("SELECT id, state, spec FROM changes WHERE proposed_by=? AND kind='confident_block' AND updated_at>=? "
@@ -396,6 +404,80 @@ def declined(app):
         fn = _matcher(json.loads(c['spec']))
         if fn:
             out.append((c['id'], c['state'], fn))
+    for c in app.db.q("SELECT id, rule_id FROM changes WHERE kind='confident_block' AND op IN ('delete', 'disable') "
+                      "AND state='applied' AND proposed_by<>? AND updated_at>=? AND rule_id IS NOT NULL", (ACTOR, since)):
+        for a in app.db.q("SELECT spec FROM changes WHERE proposed_by=? AND kind='confident_block' AND op='add' "
+                          'AND rule_id=? ORDER BY id DESC LIMIT 1', (ACTOR, c['rule_id'])):
+            try:
+                fn = _matcher(json.loads(a['spec']))
+            except ValueError:
+                fn = None
+            if fn:
+                out.append((c['id'], 'removed', fn))
+    return out
+
+
+def _path_fn(path):
+    """A raw-path matcher for an exclusion's path scope ({'mode': 'exact'|'prefix'|'regex', 'value'}), else None."""
+    if not isinstance(path, dict):
+        return None
+    mode, v = path.get('mode'), path.get('value') or ''
+    if not v or mode not in ('exact', 'prefix', 'regex'):
+        return None
+    if mode == 'regex':
+        try:
+            rx = re.compile(v)
+        except re.error:
+            return None
+        test = lambda p: bool(rx.search(p))                       # noqa: E731
+    elif mode == 'prefix':
+        test = lambda p: p.startswith(v)                          # noqa: E731
+    else:
+        test = lambda p: p == v                                   # noqa: E731
+
+    def fn(raw):
+        p = raw.split('?', 1)[0].split('#', 1)[0]
+        return any(test(x) for x in dict.fromkeys((p, urllib.parse.unquote(p))))
+    return fn
+
+
+def known_normal(app):
+    """[(what, matcher)] of paths a person or a protection set says are the application's normal use (0.5.56): the
+    paths of the exclusions in force or waiting for approval, and those of the protection sets' exclusions. A path
+    someone excluded from a CRS rule because the application needs it is no probe; blocking it outright (#167 on
+    a production site: Zimbra's /modern/runtime-config.json, while an exclusion for it waited for approval) refuses the
+    application itself."""
+    out = []
+    try:
+        for it in app.workflow.managed.items():
+            if it['kind'] == 'exclusion' and it['enabled'] and not it['deleted']:
+                spec = json.loads(it['spec']) if isinstance(it['spec'], str) else it['spec']
+                fn = _path_fn(spec.get('path'))
+                if fn:
+                    out.append(({'rule_id': it['rule_id']}, fn))
+    except Exception:
+        traceback.print_exc()
+    for c in app.db.q("SELECT id, op, spec FROM changes WHERE kind IN ('exclusion', 'bundle') AND op IN ('add', 'modify', 'bundle') "
+                      'AND state NOT IN (%s)' % ','.join('?' * len(FINAL)), FINAL):
+        try:
+            spec = json.loads(c['spec'] or '{}')
+        except ValueError:
+            continue
+        specs = [o.get('spec') or {} for o in spec.get('ops') or [] if o.get('kind') == 'exclusion'] \
+            if c['op'] == 'bundle' else [spec]
+        for sp in specs:
+            fn = _path_fn(sp.get('path')) if isinstance(sp, dict) else None
+            if fn:
+                out.append(({'open_change': c['id']}, fn))
+    try:
+        from . import protsets
+        for s in protsets.load():
+            for r in s['rules']:
+                fn = _path_fn(r['spec'].get('path')) if r['kind'] == 'exclusion' else None
+                if fn:
+                    out.append(({'protset': '%s/%s' % (s['id'], r['id'])}, fn))
+    except Exception:
+        traceback.print_exc()
     return out
 
 
@@ -985,8 +1067,7 @@ def run(app, force=False, log=print, trigger=None):
           scrub(json.dumps(st['error_log'][-30:], ensure_ascii=False)), run_id))
     # one scheduled run that hit a passing LLM-server error: the next run usually works, so tell people only when
     # the run before failed as well (or when someone asked for this run)
-    quiet = bool(err and trigger == 'timer' and transient(err)
-                 and not (db.one('SELECT error FROM analyst_runs WHERE id<? ORDER BY id DESC LIMIT 1', (run_id,)) or {'error': 'x'})['error'])
+    quiet = bool(err and trigger == 'timer' and quiet_failure(db, run_id, err))
     split = collections.Counter(v['verdict'] or 'invalid' for v in st['verdicts'])
     progress(cfg, run_id, 'error' if err else 'done', candidates=len(st['candidates']), proposals=len(st['proposals']))
     app.audit.log('analyst.run', ACTOR, 'system', None, 'error' if err else 'ok', run_id=run_id,
@@ -1003,6 +1084,40 @@ def run(app, force=False, log=print, trigger=None):
             'error': err}
 
 
+def error_code(err):
+    """The code of a run's error ("partial: 1 of 2 batches failed (http_502: ...)" -> "http_502")."""
+    e = err[len('partial: '):].split('(', 1)[-1] if err.startswith('partial: ') else err
+    return e.split(':', 1)[0].strip()
+
+
+def quiet_failure(db, run_id, err):
+    """Whether a scheduled run's failure is left out of the notifications: people hear of a cause once (0.5.56: the
+    same output_truncated was notified every 30 minutes for hours). A passing LLM-server error is told only when
+    the run before failed the same way too; any other error when it is new (the run before worked or failed
+    otherwise). A run asked for by someone is always told."""
+    code, streak = error_code(err), 0
+    for r in db.q('SELECT error FROM analyst_runs WHERE id<? ORDER BY id DESC LIMIT 50', (run_id,)):
+        if not r['error'] or error_code(r['error']) != code:
+            break
+        streak += 1
+    return streak != (1 if code in TRANSIENT else 0)
+
+
+def stuck_paths(app):
+    """Paths of candidates the model could not answer within the room lately (STUCK_HOURS): left out until then."""
+    out = set()
+    for r in app.db.q('SELECT error_log FROM analyst_runs WHERE started_at>=? AND error_log IS NOT NULL',
+                      (util.now() - STUCK_HOURS * 3600,)):
+        try:
+            log = json.loads(r['error_log'] or '[]')
+        except ValueError:
+            continue
+        for x in log if isinstance(log, list) else []:
+            if isinstance(x, dict) and x.get('gave_up') and isinstance(x.get('paths'), list):
+                out.update(p for p in x['paths'] if isinstance(p, str))
+    return out
+
+
 def transient(err):
     """The run failed only on errors that pass by themselves (every failed batch, or the first one of a partial run)."""
     e = err[len('partial: '):].split('(', 1)[-1] if err.startswith('partial: ') else err
@@ -1014,13 +1129,17 @@ def _analyse(app, client, a, st, log):
     prog('gather', window_hours=a['window_hours'])
     st['events_scanned'] = app.db.one('SELECT COUNT(*) FROM events WHERE ts>=?', (util.now() - a['window_hours'] * 3600,))[0]
     groups = gather(app, a['window_hours'], a['min_events'], a['min_sources'])
-    cover, turned_down = coverage(app), declined(app)
+    cover, turned_down, normal = coverage(app), declined(app), known_normal(app)
     chosen = []
     for g in groups:
         raws = list(g['variants'])
         hit = next((w for w, fn in cover if any(fn(r) for r in raws)), None)
         if hit:
             st['skipped'].append(dict({'path': _clean(g['path'], 300), 'reason': 'covered' if 'rule_id' in hit else 'open_change'}, **hit))
+            continue
+        hit = next((w for w, fn in normal if any(fn(r) for r in raws)), None)
+        if hit:
+            st['skipped'].append(dict({'path': _clean(g['path'], 300), 'reason': 'known_normal'}, **hit))
             continue
         dec = next(((cid, s) for cid, s, fn in turned_down if any(fn(r) for r in raws)), None)
         if dec:
@@ -1068,8 +1187,12 @@ def _analyse(app, client, a, st, log):
         if v:
             rule_v[c['id']] = v
     use_llm = getattr(client, 'use', True)
-    ask_c = [c for c in cands if c['id'] not in rule_v] if use_llm else []
-    ask_f = list(fps) if use_llm else []
+    stuck = stuck_paths(app) if use_llm else set()
+    for c in [c for c in cands if c['id'] not in rule_v] + list(fps):
+        if use_llm and c['path'] in stuck:
+            st['skipped'].append({'id': c['id'], 'path': c['path'], 'reason': 'model_stuck_recently'})
+    ask_c = [c for c in cands if c['id'] not in rule_v and c['path'] not in stuck] if use_llm else []
+    ask_f = [c for c in fps if c['path'] not in stuck] if use_llm else []
     if not use_llm:
         for c in [c for c in cands if c['id'] not in rule_v] + list(fps):
             st['skipped'].append({'id': c['id'], 'path': c['path'], 'reason': 'no_llm'})
@@ -1082,7 +1205,12 @@ def _analyse(app, client, a, st, log):
         batches.append((take_c, take_f))
     verdicts, ignored, model_alerts, replies, failed = {}, [], [], [], []
     st['llm_seconds'], st['prompt_chars'], usage_sum = 0.0, 0, collections.Counter()
-    for n, (bc, bf) in enumerate(batches, 1):
+    queue, n, leaves = list(batches), 0, 0
+    while queue:
+        bc, bf = queue.pop(0)
+        n += 1
+        batches = [None] * (n + len(queue))           # the count shown and logged: the batches so far and those waiting
+        leaves += 1
         budget = getattr(client, 'budget', None)
         if budget is not None and usage_sum.get('total_tokens', 0) >= budget:
             # the token limit ran out during this run: the rest gets no verdict (nothing is proposed for it)
@@ -1094,7 +1222,8 @@ def _analyse(app, client, a, st, log):
         st['prompt_chars'] += sum(len(m['content']) for m in msgs)
         prog('llm', candidates=len(ask_c) + len(ask_f), groups=len(groups), model=client.model[:120], batch=n, batches=len(batches))
         schema = reply_schema([c['id'] for c in bc], [c['id'] for c in bf])
-        text, room, attempt, tries = None, out_budget(len(bc) + len(bf)), 0, 0
+        text, room, attempt, tries, split = None, out_budget(len(bc) + len(bf)), 0, 0, False
+        first_room = room
         while True:
             t0, tries = time.monotonic(), tries + 1
             try:
@@ -1106,12 +1235,30 @@ def _analyse(app, client, a, st, log):
                 # an answer cut short was still produced (and paid for): counted (0.5.23)
                 usage_sum.update({k: v for k, v in ((e.info or {}).get('usage') or {}).items()
                                   if k in ('prompt_tokens', 'completion_tokens', 'total_tokens') and isinstance(v, int)})
-                if e.code == 'output_truncated' and room < MAX_OUT:
+                if isinstance((e.info or {}).get('seconds'), (int, float)):
+                    st['llm_seconds'] += e.info['seconds']        # time spent on a failed answer counts too (0.5.56)
+                if e.code == 'output_truncated' and room < min(MAX_OUT, first_room * 2):
                     # the same question with twice the room, right away (waiting does not help a cut-short answer)
                     room = min(MAX_OUT, room * 2)
                     prog('llm', candidates=len(ask_c) + len(ask_f), groups=len(groups), model=client.model[:120], batch=n,
                          batches=len(batches), retry=tries + 1, error=e.code, wait=0, max_tokens=room)
                     continue
+                if e.code == 'output_truncated' and len(bc) + len(bf) > 1:
+                    # still thinking: half the candidates each, asked next
+                    both = [('c', x) for x in bc] + [('f', x) for x in bf]
+                    half = len(both) // 2
+                    parts = [([x for k, x in pt if k == 'c'], [x for k, x in pt if k == 'f']) for pt in (both[:half], both[half:])]
+                    queue[0:0] = parts
+                    leaves -= 1
+                    split = True
+                    st['error_log'].append({'batch': n, 'batches': n + len(queue), 'code': 'batch_split',
+                                            'detail': '%d candidates asked again in two batches' % len(both),
+                                            'at': util.iso(util.now())})
+                    break
+                if e.code == 'output_truncated':
+                    # one candidate the model cannot answer within the room: left out for a while
+                    st['error_log'][-1]['paths'] = [x['path'] for x in bc + bf][:1]
+                    st['error_log'][-1]['gave_up'] = True
                 if (attempt == len(RETRY_WAITS) or e.code not in TRANSIENT
                         or time.monotonic() - t0 > RETRY_IF_FAILED_WITHIN):
                     failed.append('%s: %s' % (e.code, e.detail) if e.detail else e.code)
@@ -1120,6 +1267,8 @@ def _analyse(app, client, a, st, log):
                      batches=len(batches), retry=tries + 1, error=e.code, wait=RETRY_WAITS[attempt])
                 time.sleep(RETRY_WAITS[attempt])
                 attempt += 1
+        if split:
+            continue
         if text is None:
             continue           # fail closed: these candidates get no verdict, nothing is proposed for them
         st['llm_seconds'] += secs or 0
@@ -1140,10 +1289,10 @@ def _analyse(app, client, a, st, log):
     st['llm_seconds'] = round(st['llm_seconds'], 1)
     st['usage'] = dict(usage_sum)
     st['reply'] = '\n---\n'.join(replies)
-    if batches and failed and len(failed) == len(batches):
-        raise llm.LLMError(failed[0].split(':')[0], 'all %d batches failed' % len(batches))
+    if leaves and failed and len(failed) == leaves:
+        raise llm.LLMError(failed[0].split(':')[0], 'all %d batches failed' % leaves)
     if failed:
-        st['error'] = 'partial: %d of %d batches failed (%s)' % (len(failed), len(batches), failed[0][:120])
+        st['error'] = 'partial: %d of %d batches failed (%s)' % (len(failed), leaves, failed[0][:120])
     prog('validate', candidates=len(cands), llm_seconds=st['llm_seconds'])
     st['verdicts'] = [verdicts.get(cid) or {'id': cid, 'verdict': None, 'confidence': None, 'reason': '', 'regex': None,
                                             'label': None, 'problem': 'no_verdict'} for cid in list(by_id) + list(fp_by_id)]

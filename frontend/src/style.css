@@ -312,6 +312,17 @@ table.grid td.empty, .empty { color: var(--muted); text-align: center; padding: 
 .sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
 .localrule td { background: var(--warn-bg); }
 .rules-ids { color: var(--muted); font-size: 12.5px; }
+/* the rules cell of an event table: attack-type tags on top, rule ids below in a grid of equal-width boxes, so the
+   ids line up in columns from row to row (equal widths in a wrapping row); the highlight sits on the id text only (the hidden funnel keeps its gap) */
+.rulecell { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.rc-fams { display: flex; flex-wrap: wrap; gap: 3px 4px; max-width: 100%; }
+.rc-fam > .fv-text { display: inline-block; max-width: 100%; font-size: 12px; line-height: 18px; padding: 0 6px; border-radius: 4px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); }
+.rc-ids { display: flex; flex-wrap: wrap; gap: 2px; max-width: 100%; font-size: 12px; }
+.rid { display: inline-flex; align-items: center; }
+.rid > .fv-text { display: inline-block; box-sizing: border-box; width: calc(6ch + 12px); padding: 0 6px; border-radius: 4px; line-height: 18px; color: var(--muted); }
+.rid.local > .fv-text { color: var(--warn); background: var(--warn-bg); }
+.rid.more { color: var(--muted); padding-left: 6px; line-height: 18px; }
+span.rid:not(.fv):not(.more) { margin-right: 20px; }
 .idlink { margin-right: 6px; }
 
 .trunc { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
@@ -478,10 +489,18 @@ pre.diff .dh { color: var(--muted); font-weight: 600; }
 .checkrow { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
 .checkbody { margin-left: 4px; padding-left: 10px; border-left: 2px solid var(--border); display: flex; flex-direction: column; gap: 6px; }
 .samples { display: flex; flex-direction: column; gap: 3px; }
-.timeline { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.timeline li { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; border-bottom: 1px solid var(--border); padding-bottom: 5px; }
+.timeline { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: max-content max-content minmax(0, 1fr); gap: 6px 0; }
+/* each entry spans the list's columns (subgrid), so the step and who did it line up from row to row and the note
+   starts under the step, not under the time */
+.timeline li { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; column-gap: 12px; row-gap: 3px; align-items: baseline;
+  border-bottom: 1px solid var(--border); padding-bottom: 5px; }
 .timeline li:last-child { border-bottom: none; }
-.timeline .sub { flex-basis: 100%; }
+.timeline .sub { grid-column: 2 / -1; }
+@media (max-width: 640px) {
+  .timeline { display: flex; flex-direction: column; }
+  .timeline li { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+  .timeline .sub { flex-basis: 100%; }
+}
 .rowactions { display: flex; flex-direction: column; gap: 4px; align-items: stretch; }
 
 /* --- compliance / integrity ------------------------------------------------------------------- */

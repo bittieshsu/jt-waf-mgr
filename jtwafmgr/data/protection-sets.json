@@ -2875,6 +2875,117 @@
       "CVE-2026-33371",
       "CVE-2026-73575"
      ]
+    },
+    {
+     "id": "body-unchecked",
+     "default": false,
+     "needs": [],
+     "spec": {
+      "target": "body_unchecked",
+      "exceptions": [
+       "^/service/soap(?:/|$)",
+       "^/service/upload(?:/|$)"
+      ],
+      "msg": "request body ModSecurity did not inspect (too large or unparsable)",
+      "reference": "https://github.com/owasp-modsecurity/ModSecurity/wiki/Reference-Manual-(v3.x)",
+      "source": "external"
+     },
+     "tests": [
+      {
+       "path": "/service/home/~/",
+       "method": "POST",
+       "headers": {
+        "Content-Type": "multipart/form-data; boundary=jtwafmgr0556"
+       },
+       "body": "--jtwafmgr0556\r\nContent-Disposition: form-data; name=\"fmt\"\r\n\r\nics\r\n",
+       "expect": 403
+      },
+      {
+       "path": "/service/soap/NoOpRequest",
+       "method": "POST",
+       "headers": {
+        "Content-Type": "application/soap+xml; charset=utf-8"
+       },
+       "body": "{\"Header\":{\"context\":{\"_jsns\":\"urn:zimbra\"}},\"Body\":{\"NoOpRequest\":{\"_jsns\":\"urn:zimbraMail\"}}}",
+       "expect": 200
+      },
+      {
+       "path": "/service/upload?fmt=raw,extended",
+       "method": "POST",
+       "headers": {
+        "Content-Type": "multipart/form-data; boundary=jtwafmgr0556"
+       },
+       "body": "--jtwafmgr0556\r\nContent-Disposition: form-data; name=\"requestId\"\r\n\r\nclient_1\r\n",
+       "expect": 200
+      }
+     ],
+     "refs": [
+      "https://github.com/owasp-modsecurity/ModSecurity/wiki/Reference-Manual-(v3.x)"
+     ],
+     "cves": []
+    },
+    {
+     "id": "modern-runtime-config",
+     "kind": "exclusion",
+     "default": "crs_blocks",
+     "needs": [],
+     "spec": {
+      "path": {
+       "mode": "exact",
+       "value": "/modern/runtime-config.json"
+      },
+      "method": "GET",
+      "source": "all",
+      "action": "remove_target_by_id",
+      "rule_ids": [
+       930130
+      ],
+      "targets": [
+       "REQUEST_FILENAME"
+      ]
+     },
+     "tests": [
+      {
+       "path": "/modern/runtime-config.json",
+       "method": "GET",
+       "expect": 200
+      }
+     ],
+     "refs": [],
+     "cves": []
+    },
+    {
+     "id": "activesync-content-type",
+     "kind": "exclusion",
+     "default": "crs_blocks",
+     "needs": [],
+     "spec": {
+      "path": {
+       "mode": "regex",
+       "value": "^/(?:Microsoft-Server-ActiveSync|microsoft-server-activesync)$"
+      },
+      "method": "POST",
+      "source": "all",
+      "content_type": "^application/vnd\\.ms-sync(?:\\.wbxml)?\\s*(?:;|$)",
+      "action": "remove_rule",
+      "rule_ids": [
+       920420
+      ]
+     },
+     "tests": [
+      {
+       "path": "/Microsoft-Server-ActiveSync?Cmd=Sync&User=jdoe&DeviceId=ApplF2LXX0000&DeviceType=iPhone",
+       "method": "POST",
+       "headers": {
+        "Content-Type": "application/vnd.ms-sync.wbxml",
+        "MS-ASProtocolVersion": "16.1"
+       },
+       "body": "\u0003\u0001j\u0000",
+       "expect": 200
+      }
+     ],
+     "refs": [],
+     "cves": []
     }
    ]
   },
