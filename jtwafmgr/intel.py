@@ -23,6 +23,7 @@ automatic application only as Settings > Change workflow allows (apply.auto_tigh
 affects a confirmed version is not held by the daily limit (at most URGENT_PER_DAY a day) and raises a critical alert.
 """
 import calendar
+import datetime
 import html.parser
 import http.client
 import ipaddress
@@ -1123,8 +1124,8 @@ def _origin_change(db, item):
 def propose_hub_patches(app, run_id, log=print):
     """Open threats without a virtual patch whose CVE has a CrowdSec Hub rule: the hub's rule (written and tested
     upstream, for any part of the request) is proposed for the product's sites instead of a rule from the model. Exploited
-    in the wild and affecting us: the workflow may apply it at once (apply.auto_tighten_intel); otherwise a person
-    approves. Returns the change ids."""
+    in the wild, or critical / high, and affecting us or not known: the workflow may apply it at once
+    (apply.auto_tighten_intel, 0.5.57); otherwise a person approves. Returns the change ids."""
     from .changes import ChangeError
     db = app.db
     if not app.cfg['hub'].get('enabled'):
@@ -1162,7 +1163,8 @@ def propose_hub_patches(app, run_id, log=print):
                 continue
             if not item['enabled']:
                 continue            # a person switched it off: not switched on again from here
-            # in force for other sites: the product's sites added (a person approves: a changed rule counts as loosening)
+            # in force for other sites: the product's sites added (0.5.57: the same file on more sites is tightening,
+            # applied by itself as a new one would be)
             try:
                 cid = app.workflow.propose('modify', None, {'hosts': sorted(set(have.get('hosts') or []) | set(hosts))},
                                            util.clip(reasons.text('intel_hub_add', hosts=', '.join(missing), rule=hr['name'],
@@ -2631,6 +2633,69 @@ def interrupted(db, cfg, now):
     return n
 
 
+WATCH_REFRESH = 2 * 3600    # between the searches, the structured sources are read again when their copy is this old
+WATCH_GAP = 3600            # a search the watch starts: at most this often
+WATCH_DAYS = 30             # a catalog entry or an advisory newer than this is news
+
+
+def watch(app, now=None, log=print):
+    """Between the periodic searches (0.5.57; the user: "what if we are attacked at night, with nobody at work?"):
+    each hourly wake reads CISA's catalog of exploited vulnerabilities and Synology's and QNAP's advisories again when
+    their copy is WATCH_REFRESH old -- no model, no tokens. A catalog entry or an advisory about confirmed software
+    that was not there before starts the full search at once, so its virtual patch is proposed (and applied as
+    Settings allow) within the hour instead of at the next scheduled run. Returns why a search is due, or None.
+    The first look only notes what is there."""
+    cfg, db = app.cfg, app.db
+    now = now or util.now()
+    if readiness(cfg) or over_budget(cfg, db):
+        return None
+    products = software.confirmed(db)
+    if not products:
+        return None
+    from . import kev, qnapsec, synologysec
+    for name, up in (('kev', lambda: kev.update(cfg, log=log, refresh=WATCH_REFRESH)),
+                     ('synology', lambda: synologysec.update(cfg, products, log=log, refresh=WATCH_REFRESH)),
+                     ('qnap', lambda: qnapsec.update(cfg, products, log=log, refresh=WATCH_REFRESH))):
+        try:
+            up()
+        except Exception as e:      # noqa: BLE001 -- the copy there is stays; the others are still read
+            log('intel: watch: %s not read: %s' % (name, type(e).__name__))
+    since = now - WATCH_DAYS * 86400
+    cut = datetime.datetime.fromtimestamp(since).date().isoformat()
+    found = {}
+    try:
+        exploited = {r[0] for r in db.q("SELECT cve FROM intel_threats WHERE exploited=1")}
+        for e in kev.matching(cfg, products, limit=200):
+            if str(e.get('added') or '') >= cut and e['cve'] not in exploited:
+                found['kev:' + e['cve']] = '%s (%s) is in CISA\'s catalog of exploited vulnerabilities' % (
+                    e['cve'], util.clip(str(e.get('product') or ''), 60))
+    except Exception as e:          # noqa: BLE001
+        log('intel: watch: catalog unreadable: %s' % type(e).__name__)
+    for name, mod in (('synology', synologysec), ('qnap', qnapsec)):
+        try:
+            for a in mod.matching(cfg, products, days=WATCH_DAYS, now=now):
+                if a.get('about') and a.get('id'):
+                    found['%s:%s' % (name, a['id'])] = '%s advisory %s (%s)' % (
+                        'Synology' if name == 'synology' else 'QNAP', a['id'], ', '.join(a['about'])[:80])
+        except Exception as e:      # noqa: BLE001
+            log('intel: watch: %s advisories unreadable: %s' % (name, type(e).__name__))
+    try:
+        seen = set(json.loads(db.get_meta('intel.watch_seen') or 'null') or [])
+        first = db.get_meta('intel.watch_seen') is None
+    except ValueError:
+        seen, first = set(), True
+    new = [k for k in found if k not in seen]
+    if first or not new:
+        if first or len(seen | set(found)) != len(seen):
+            db.set_meta('intel.watch_seen', json.dumps(sorted(seen | set(found))[-2000:]))
+        return None
+    last = db.one("SELECT started_at FROM intel_runs ORDER BY id DESC LIMIT 1")
+    if last and now - last['started_at'] < WATCH_GAP:
+        return None                 # a search has just run: the next wake looks again (nothing marked seen)
+    db.set_meta('intel.watch_seen', json.dumps(sorted(seen | set(found))[-2000:]))
+    return '; '.join(found[k] for k in new[:5])
+
+
 def run_job(app, log=print):
     """jt-waf-mgr-intel.service: run when asked, or when intel.interval_hours has passed (a connection test first)."""
     cfg, db = app.cfg, app.db
@@ -2649,6 +2714,14 @@ def run_job(app, log=print):
     if what == 'submission' or pending_submissions(db):
         # a page or a text handed in: read and judged now, without the whole search (0.5.10)
         return run(app, 'submission', log=log, mode='submissions')
+    try:
+        news = watch(app, log=log)
+    except Exception as e:          # noqa: BLE001 -- the scheduled search still comes
+        log('intel: watch failed: %s' % type(e).__name__)
+        news = None
+    if news:
+        log('intel: watch: %s: searching now' % news)
+        return run(app, 'watch', log=log)
     return None
 
 

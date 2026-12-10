@@ -90,14 +90,14 @@ def parse(raw):
     return {'catalog_version': util.clip(str(d.get('catalogVersion') or ''), 40), 'entries': out}
 
 
-def update(cfg, get=None, now=None, log=print):
+def update(cfg, get=None, now=None, log=print, refresh=None):
     """Download when on and the copy is older than REFRESH. Returns 'off', 'fresh', 'updated' or 'failed:<code>'."""
     if not cfg['intel'].get('kev'):
         return 'off'
     p = path(cfg)
     now = now or time.time()
     try:
-        if now - os.path.getmtime(p) < REFRESH:
+        if now - os.path.getmtime(p) < (refresh or REFRESH):   # (the hourly watch: sooner, 0.5.57)
             return 'fresh'
     except OSError:
         pass

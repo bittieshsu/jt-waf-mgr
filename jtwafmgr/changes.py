@@ -232,6 +232,9 @@ class Workflow:
         else:
             spec = json.loads(item['spec'])
         d = rulegen.direction(op, kind, text)
+        if op == 'modify' and kind == 'crowdsec':
+            # 0.5.57: the same CrowdSec rule (the same file) for more sites only is tightening, not a changed rule
+            d = hub_modify_direction(json.loads(item['spec']), spec)
         if op == 'modify' and kind == 'country':
             try:
                 d = rulegen.country_modify_direction(json.loads(item['spec']), spec, item['text'], text)
@@ -1560,7 +1563,7 @@ class Workflow:
         urgent = by == 'intel' and self._intel_urgent(cid)
         if r['direction'] != 'tighten' or not on or r['evidence_override']:
             return
-        if r['op'] == 'add' and r['kind'] == 'crowdsec':
+        if r['kind'] == 'crowdsec' and r['op'] in ('add', 'modify'):
             return self._auto_crowdsec(cid, r, urgent)
         if r['op'] != 'add' or r['kind'] != 'confident_block':
             return
@@ -1581,27 +1584,49 @@ class Workflow:
                 return          # no evidence and no sandbox run: a person (0.5.23)
         if not unseen and (not ev.get('ok') or ev.get('external_success', 1) or ev.get('internal_other', 1)):
             return
-        day = datetime.date.today().isoformat()
-        n = self.db.one("SELECT COUNT(*) FROM change_log WHERE action='auto_approved' AND date(ts, 'unixepoch', 'localtime')=?",
-                        (day,))[0]
-        if n >= self.setting('apply.auto_tighten_daily_limit') and not urgent:
-            self.log(cid, 'system', 'auto_apply_skipped', 'daily limit reached')
+        if not urgent and not self._under_daily_limit(cid, by):
             return
         self.log(cid, 'system', 'auto_approved', 'tightening, all checks passed' + (
             '; virtual patch for a vulnerability exploited in the wild (no daily limit)' if urgent else ''))
         self.app.audit.log('change.approved', 'system', 'system', None, 'ok', change_id=cid, auto=True)
         self._queue_apply(cid, 'system')
 
+    def _under_daily_limit(self, cid, by):
+        """Today's automatic approvals of this kind of proposer (the threat intelligence, the event analysis, the
+        others) are below apply.auto_tighten_daily_limit. 0.5.57: one count for all of them let the event analysis' blocks
+        use up the day before a virtual patch came. Over it: noted once a day, the change waits for a person (or for
+        tomorrow: pending changes of the threat intelligence are looked at again)."""
+        group = by if by in ('intel', 'analyst') else None
+        day = datetime.date.today().isoformat()
+        who = "c.proposed_by=?" if group else "c.proposed_by NOT IN ('intel', 'analyst')"
+        n = self.db.one("SELECT COUNT(*) FROM change_log l JOIN changes c ON c.id=l.change_id WHERE l.action='auto_approved' "
+                        "AND date(l.ts, 'unixepoch', 'localtime')=? AND " + who, (day, group) if group else (day,))[0]
+        if n < self.setting('apply.auto_tighten_daily_limit'):
+            return True
+        if not self.db.one("SELECT 1 FROM change_log WHERE change_id=? AND action='auto_apply_skipped' "
+                           "AND date(ts, 'unixepoch', 'localtime')=?", (cid, day)):
+            self.log(cid, 'system', 'auto_apply_skipped', 'daily limit reached')
+        return False
+
     def _auto_crowdsec(self, cid, r, urgent):
-        """A CrowdSec rule goes in without a person only as the virtual patch of a vulnerability exploited in the wild that
-        affects confirmed software (the threat intelligence proposed it): from outside only, the hub's file not warning
-        about ordinary requests, the hub's own attack requests refused by the rule and the sites' recent requests not."""
+        """A CrowdSec rule the threat intelligence proposed as the virtual patch of a serious vulnerability of confirmed
+        software (exploited in the wild, or critical / high; our version affected or not known) goes in without a person:
+        from outside only, on the product's sites (never every site at once), the hub's file not warning about ordinary
+        requests, the hub's own attack requests refused by the rule and the sites' recent requests not. A rule that reads
+        the request body (which the recent requests do not carry) only for one exploited in the wild. The same rule
+        for more sites (op modify, the same file) likewise. 0.5.57: before, only an exploited one that affects a
+        confirmed version, and a person approved the rest -- at night nobody does (the user, 2026-12-10)."""
         from . import hub
         spec = json.loads(r['spec'])
-        if not urgent or r['proposed_by'] != 'intel' or spec.get('source') != 'external' or spec.get('fp_warning') or \
+        if r['proposed_by'] != 'intel' or spec.get('source') != 'external' or spec.get('fp_warning') or \
                 spec.get('all_sites'):
             return                  # (every site at once: always a person's decision)
-        if not str(spec.get('name') or '').startswith('crowdsecurity/') or not hub.url_header_only(spec.get('yaml') or ''):
+        serious = urgent or self._intel_serious(cid)
+        if not serious:
+            return
+        if not str(spec.get('name') or '').startswith('crowdsecurity/'):
+            return
+        if not urgent and not hub.url_header_only(spec.get('yaml') or ''):
             # like the confident blocks applied by themselves: only what the URL, the method or a named header shows (the
             # sites' recent requests checked in the sandbox carry no bodies, cookies or parameters of forms)
             return
@@ -1609,10 +1634,33 @@ class Workflow:
         if not sb.get('ok') or sb.get('skipped') or not any(
                 x.get('origin') == 'upstream' and x.get('ok') for x in sb.get('results') or []):
             return
-        self.log(cid, 'system', 'auto_approved', 'tightening, all checks passed; virtual patch for a vulnerability exploited '
-                                                 'in the wild (CrowdSec rule, the hub\'s own attack requests refused)')
+        if not urgent and not self._under_daily_limit(cid, 'intel'):
+            return
+        self.log(cid, 'system', 'auto_approved', 'tightening, all checks passed; virtual patch (CrowdSec rule, the hub\'s '
+                                                 'own attack requests refused) for ' + (
+                                                     'a vulnerability exploited in the wild' if urgent else
+                                                     'a critical or high vulnerability'))
         self.app.audit.log('change.approved', 'system', 'system', None, 'ok', change_id=cid, auto=True)
         self._queue_apply(cid, 'system')
+
+    def _intel_serious(self, cid):
+        """A threat this change is the virtual patch of: open, our version affected or not known, critical or high."""
+        from .intel import MAY_AFFECT
+        return bool(self.db.one("SELECT 1 FROM intel_threats WHERE patch_change_id=? AND status='open' AND affected IN (%s) "
+                                "AND severity IN ('critical', 'high')" % ','.join('?' * len(MAY_AFFECT)),
+                                (cid,) + tuple(MAY_AFFECT)))
+
+    def reconsider_intel(self):
+        """The threat intelligence's tightening changes still waiting for a person: looked at again (0.5.57) -- the
+        vulnerability may have become exploited in the wild since, or a new day lifted the daily limit."""
+        if not self.setting('apply.auto_tighten_intel'):
+            return
+        for row in self.db.q("SELECT id FROM changes WHERE state='pending_approval' AND proposed_by='intel' "
+                             "AND direction='tighten' ORDER BY id"):
+            try:
+                self._maybe_auto_apply(row[0])
+            except Exception:       # noqa: BLE001 -- the change waits as it was
+                traceback.print_exc()
 
     def _intel_urgent(self, cid):
         """A virtual patch for a vulnerability exploited in the wild that affects a confirmed version."""
@@ -2031,7 +2079,7 @@ class Workflow:
 
     # --- worker ---------------------------------------------------------------------------
     def run(self):
-        last_expiry = 0.0
+        last_expiry = last_reconsider = 0.0
         while not self._stop.is_set():
             try:
                 self.collect_results()
@@ -2045,6 +2093,9 @@ class Workflow:
                         traceback.print_exc()
                     from . import hub
                     hub.marker(self.cfg)        # the CrowdSec rules job downloads only while switched on
+                if time.time() - last_reconsider > 600:
+                    last_reconsider = time.time()
+                    self.reconsider_intel()
                 for row in self.db.q("SELECT id FROM changes WHERE state='checking' ORDER BY kind='pause' DESC, id"):
                     self._pause_first()
                     self.run_checks(row[0])
@@ -2086,6 +2137,24 @@ class Workflow:
     def stop(self):
         self._stop.set()
         self._wake.set()
+
+
+def hub_modify_direction(old, new):
+    """A change to a CrowdSec rule: tightening when it is the same rule file (same hash) on at least the same sites
+    (or every site now), its sources not narrowed; anything else (a newer file, sites taken away) is loosening."""
+    try:
+        if not old.get('sha256') or old.get('sha256') != new.get('sha256') or old.get('name') != new.get('name'):
+            return 'loosen'
+        if old.get('all_sites') and not new.get('all_sites'):
+            return 'loosen'
+        if not new.get('all_sites') and not set(old.get('hosts') or []) <= set(new.get('hosts') or []):
+            return 'loosen'
+        src_old, src_new = old.get('source') or 'external', new.get('source') or 'external'
+        if src_old != src_new and src_new != 'all':
+            return 'loosen'
+        return 'tighten'
+    except (AttributeError, TypeError):
+        return 'loosen'
 
 
 def _touched(it, r):

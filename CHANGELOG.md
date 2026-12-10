@@ -2,6 +2,16 @@
 
 **English** · [繁體中文](CHANGELOG_zh-TW.md) · [日本語](CHANGELOG_ja.md)
 
+## 0.5.57 (2026-12-10)
+
+- Threat intelligence protects without a person more often, so an attack at night is blocked before anyone is at work:
+  - CrowdSec Hub rules: before, only a vulnerability exploited in the wild that affects a confirmed version was applied by itself; a person approved the rest. Now a vulnerability exploited in the wild, or rated critical or high, whose version here is affected or not known, is applied by itself too. The conditions: from outside only, on that software's sites only (every site at once always needs a person), the upstream file not warning about false positives, the hub's own attack requests refused in the sandbox and the sites' recent requests not. A rule that reads the request body (the recent requests carry none to compare) applies by itself only for a vulnerability exploited in the wild.
+  - The same CrowdSec rule on more sites (the same rule file, sites only added) counts as tightening. It counted as loosening, which needed a person and a one-time code.
+  - The daily limit of automatic applies is counted apart for threat intelligence, event analysis and the rest. Before, the event analysis' automatic blocks could use up the day and a virtual patch waited for a person.
+  - Threat intelligence changes waiting for approval are looked at again every 10 minutes: one whose vulnerability has since been listed as exploited, or whose day's limit is over, is applied by itself.
+  - Between the scheduled searches, every hour the program checks CISA's catalog of exploited vulnerabilities and the Synology and QNAP advisories (those switched on; downloaded again every 2 hours instead of daily; no model). Something new about software here (from the last 30 days) starts a full search at once instead of waiting for the next scheduled one (every 6 hours by default). The run's trigger reads "New exploited vulnerability or advisory".
+  - Unchanged: only tightening, only outside sources; where the access logs can show it, no ordinary request may be blocked; loosening always needs a person; automatic applies can be switched off in Settings.
+
 ## 0.5.56 (2026-12-09)
 
 - Zimbra protection set: three entries for what the CRS refuses in normal use, measured on a real site:

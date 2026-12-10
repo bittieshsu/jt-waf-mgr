@@ -1,4 +1,4 @@
-# jt-waf-mgr v0.5.56
+# jt-waf-mgr v0.5.57
 
 **English** · [繁體中文](README_zh-TW.md) · [日本語](README_ja.md)
 
@@ -151,7 +151,10 @@ measuring on your own traffic before you rely on it; a CDN or cloud WAF is the o
   virtual patch per vulnerability for every site it reaches (a narrow confident block, checked like any change: the
   evidence where the access logs can show it, always the sandbox) and applies it without a person once the checks
   pass, within the daily limit; one for an exploited vulnerability that affects you goes past the limit, and a critical
-  alert asks a person if its checks fail. The program searches every product, and the languages and frameworks it is
+  alert asks a person if its checks fail. CrowdSec Hub rules apply by themselves too for a vulnerability exploited in
+  the wild or rated critical or high (on that software's sites only); between searches, every hour the program checks
+  the KEV catalog and the Synology and QNAP advisories and searches at once when something new appears, so nobody
+  needs to be at work at night. The program searches every product, and the languages and frameworks it is
   built on (a PHP flaw reaches every PHP application), itself each run; an announced security release raises an alert,
   and the search runs again once it is out. A person can also hand it a page or a text (a news article, a vendor
   advisory) to read now. Token limits per day and month; a run ends within 45 minutes.
@@ -242,7 +245,7 @@ measuring on your own traffic before you rely on it; a CDN or cloud WAF is the o
 
 ```sh
 sudo mkdir -p /opt/jt-waf-mgr-install && cd /opt/jt-waf-mgr-install   # a fixed place for the releases
-V=0.5.56; B=https://github.com/jasoncheng7115/jt-waf-mgr/releases/download/v$V
+V=0.5.57; B=https://github.com/jasoncheng7115/jt-waf-mgr/releases/download/v$V
 for f in jt-waf-mgr-$V.tar.gz jt-waf-mgr-$V.tar.gz.sig release-key.pem; do sudo curl -fsSLO $B/$f; done   # the release, its signature, the public key
 openssl dgst -sha256 -verify release-key.pem -signature jt-waf-mgr-$V.tar.gz.sig jt-waf-mgr-$V.tar.gz
 sudo rm -rf current && sudo mkdir current && sudo tar xzf jt-waf-mgr-$V.tar.gz -C current --strip-components=1 && cd current
@@ -467,7 +470,7 @@ the file next to the current values and writes only what you tick).
 
 ```sh
 cd /opt/jt-waf-mgr-install   # the new release, unpacked into the same current
-V=0.5.56; B=https://github.com/jasoncheng7115/jt-waf-mgr/releases/download/v$V
+V=0.5.57; B=https://github.com/jasoncheng7115/jt-waf-mgr/releases/download/v$V
 for f in jt-waf-mgr-$V.tar.gz jt-waf-mgr-$V.tar.gz.sig; do sudo curl -fsSLO $B/$f; done
 sudo rm -rf current && sudo mkdir current && sudo tar xzf jt-waf-mgr-$V.tar.gz -C current --strip-components=1 && cd current
 sudo ./upgrade.sh --check     # every check, nothing changed
